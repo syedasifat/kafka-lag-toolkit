@@ -16,7 +16,7 @@ from lagkit.admin import ensure_topic, partition_count, wait_for_broker
 from lagkit.consumer import LagConsumer
 from lagkit.eventlog import EventLog, read_logs
 from lagkit.producer import LoadProducer, make_events
-from lagkit.settings import Settings
+from lagkit.settings import Settings, client_config
 
 BOOTSTRAP = os.environ.get("KAFKA_BOOTSTRAP", "localhost:59092")
 
@@ -64,7 +64,7 @@ class KafkaHandle:
 
     def _group_client(self, group: str) -> Consumer:
         return Consumer(
-            {"bootstrap.servers": self.bootstrap, "group.id": group, "enable.auto.commit": False}
+            {**client_config(self.bootstrap), "group.id": group, "enable.auto.commit": False}
         )
 
     def committed(self, group: str, topic: str) -> dict[int, int]:

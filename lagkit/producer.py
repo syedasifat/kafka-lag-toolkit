@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from confluent_kafka import Producer
 
 from lagkit.messages import Event, encode
+from lagkit.settings import client_config
 
 
 def key_for(e: Event, fix_hot_key: bool) -> bytes:
@@ -54,7 +55,7 @@ class LoadProducer:
         self.topic = topic
         self.fix_hot_key = fix_hot_key
         self._p = Producer(
-            {"bootstrap.servers": bootstrap, "linger.ms": 5, "enable.idempotence": False}
+            {**client_config(bootstrap), "linger.ms": 5, "enable.idempotence": False}
         )
 
     def send(self, e: Event, partition: int | None = None) -> None:

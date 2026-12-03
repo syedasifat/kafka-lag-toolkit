@@ -56,9 +56,15 @@ class Settings:
         )
 
 
+def client_config(bootstrap: str) -> dict[str, object]:
+    # IPv4 only: Docker port forwards on a laptop often listen on IPv4 only, and a
+    # refused ::1 connection costs a reconnect cycle in librdkafka.
+    return {"bootstrap.servers": bootstrap, "broker.address.family": "v4"}
+
+
 def consumer_config(s: Settings) -> dict[str, object]:
     return {
-        "bootstrap.servers": s.bootstrap,
+        **client_config(s.bootstrap),
         "group.id": s.group,
         "client.id": s.consumer_name,
         "auto.offset.reset": "earliest",

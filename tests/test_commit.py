@@ -16,7 +16,7 @@ def test_sigkill_loses_messages_only_without_the_fix(kafka, spawn_consumer, tmp_
     env = {"FIX_COMMIT_AFTER": str(int(fix)), "HANDLER_MS": "5", "BATCH_SIZE": "500"}
     first = spawn_consumer(topic, group, str(tmp_path), CONSUMER_NAME="c-1", **env)
     wait_for_done(str(tmp_path), at_least=300, timeout_s=30)
-    time.sleep(1.5)
+    time.sleep(0.5)  # inside the batch, after at least one auto-commit
     first.kill()
     first.wait()
     second = spawn_consumer(topic, group, str(tmp_path), CONSUMER_NAME="c-2", **env)

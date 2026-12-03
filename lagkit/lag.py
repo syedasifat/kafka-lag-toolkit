@@ -4,6 +4,8 @@ from dataclasses import dataclass
 
 from confluent_kafka import Consumer, TopicPartition
 
+from lagkit.settings import client_config
+
 
 @dataclass(frozen=True)
 class PartitionLag:
@@ -38,12 +40,12 @@ class LagReader:
         self.topic = topic
         # Reads committed offsets only. It never subscribes, so it never joins the group.
         self._group = Consumer(
-            {"bootstrap.servers": bootstrap, "group.id": group, "enable.auto.commit": False}
+            {**client_config(bootstrap), "group.id": group, "enable.auto.commit": False}
         )
         # Reads one message for its timestamp. A throw-away group id; it never commits.
         self._peek = Consumer(
             {
-                "bootstrap.servers": bootstrap,
+                **client_config(bootstrap),
                 "group.id": f"klag-peek-{uuid.uuid4().hex}",
                 "enable.auto.commit": False,
                 "enable.auto.offset.store": False,

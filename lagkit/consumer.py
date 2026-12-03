@@ -5,6 +5,7 @@ import time
 from confluent_kafka import Consumer, KafkaError, KafkaException, Message, TopicPartition
 
 from lagkit.eventlog import EventLog
+from lagkit.lanes import KeyLanes
 from lagkit.messages import decode
 from lagkit.offsets import OffsetTracker
 from lagkit.settings import Settings, consumer_config
@@ -20,6 +21,9 @@ class LagConsumer:
         self.max_poll_gap_ms = 0.0
         self.tracker = OffsetTracker()
         self._store_lock = threading.Lock()
+        self.lanes: KeyLanes | None = None
+        if settings.fix_concurrency or settings.fix_poll_loop:
+            self.lanes = KeyLanes(settings.lanes if settings.fix_concurrency else 1, self._handle)
         self.c = Consumer(consumer_config(settings))
 
     # --- ownership -------------------------------------------------------------
@@ -37,12 +41,16 @@ class LagConsumer:
         ps = sorted(p.partition for p in parts)
         self.log.write({"ev": "revoke", "parts": ps})
         if self.s.fix_commit_after:
+            if self.lanes is not None:
+                self.lanes.drain(ps, self.s.drain_timeout_s)
             self._commit_sync(ps)
         self._forget(ps)
 
     def _forget(self, ps: list[int]) -> None:
         with self._store_lock:
             self.tracker.drop(ps)
+        if self.lanes is not None:
+            self.lanes.discard(ps)
         with self._owned_lock:
             self._owned.difference_update(ps)
 
@@ -122,16 +130,26 @@ class LagConsumer:
                 if self.s.fix_commit_after:
                     for m in msgs:
                         self.tracker.add(m.partition(), m.offset())
-                for m in msgs:
-                    self._handle(m)
-                    self._on_done(m.partition(), m.offset())
+                if self.lanes is None:
+                    for m in msgs:
+                        self._handle(m)
+                        self._on_done(m.partition(), m.offset())
+                else:
+                    for m in msgs:
+                        self.lanes.submit(m.partition(), m, self._on_done)
+                    self.lanes.join(timeout_s=3600)
         finally:
             self.close()
 
     def close(self) -> None:
+        owned = sorted(self.assignment())
+        if self.lanes is not None:
+            self.lanes.drain(owned, self.s.drain_timeout_s)  # a clean stop finishes the work
         if self.s.fix_commit_after:
-            self._commit_sync(sorted(self.assignment()))
+            self._commit_sync(owned)
         self.c.close()
+        if self.lanes is not None:
+            self.lanes.close()
         self.log.write({"ev": "stats", "max_poll_gap_ms": round(self.max_poll_gap_ms, 1)})
 
 

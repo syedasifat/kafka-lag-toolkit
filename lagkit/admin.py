@@ -3,9 +3,11 @@ import time
 from confluent_kafka import KafkaError, KafkaException
 from confluent_kafka.admin import AdminClient, NewTopic
 
+from lagkit.settings import client_config
+
 
 def _admin(bootstrap: str) -> AdminClient:
-    return AdminClient({"bootstrap.servers": bootstrap})
+    return AdminClient({**client_config(bootstrap)})
 
 
 def ensure_topic(bootstrap: str, name: str, partitions: int) -> None:
