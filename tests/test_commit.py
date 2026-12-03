@@ -1,3 +1,4 @@
+import signal
 import time
 import uuid
 
@@ -22,9 +23,7 @@ def test_sigkill_loses_messages_only_without_the_fix(kafka, spawn_consumer, tmp_
     env = {"FIX_COMMIT_AFTER": str(int(fix)), **(INLINE if mode == "inline" else LANES)}
     first = spawn_consumer(topic, group, str(tmp_path), CONSUMER_NAME="c-1", **env)
     wait_for_done(str(tmp_path), at_least=200, timeout_s=30)
-    time.sleep(1.5)  # more than one auto-commit interval
-    first.kill()
-    first.wait()
+    _kill_when_committed_state_is_known(kafka, first, group, topic, str(tmp_path), ahead=not fix)
     second = spawn_consumer(topic, group, str(tmp_path), CONSUMER_NAME="c-2", **env)
     wait_for_committed_end(kafka, group, topic, timeout_s=90)
     second.terminate()
@@ -36,23 +35,57 @@ def test_sigkill_loses_messages_only_without_the_fix(kafka, spawn_consumer, tmp_
         assert a.lost > 0
 
 
+def _kill_when_committed_state_is_known(kafka, proc, group, topic, events_dir, ahead):
+    """Freeze the consumer (SIGSTOP), read the committed offset and the handled offsets,
+    and SIGKILL it only in the wanted state. Without the fix, the wanted state is a
+    committed offset above the next unhandled offset: a crash there loses messages. With
+    the fix, the committed offset must never be above it; the kill comes after the first
+    commit."""
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        proc.send_signal(signal.SIGSTOP)
+        done = {r["o"] for r in read_logs(events_dir) if r["ev"] == "done" and r["p"] == 0}
+        committed = kafka.committed(group, topic).get(0)
+        handled = 0
+        while handled in done:
+            handled += 1  # the first offset that is not handled
+        if committed is not None:
+            if not ahead:
+                assert committed <= handled, (committed, handled)
+                break
+            if committed > handled:
+                break
+        proc.send_signal(signal.SIGCONT)
+        time.sleep(0.05)
+    else:
+        raise AssertionError("the committed offset never reached the wanted state in 60 s")
+    proc.kill()
+    proc.wait()
+
+
 def test_revoke_commits_the_handled_watermark(kafka, run_consumers):
     topic = kafka.topic(partitions=6)
-    # Keys by tenant/entity use all 8 lanes, so the revoke drain ends inside 2 s.
-    kafka.produce(topic, n=6_000, fix_hot_key=True)
+    # Capacity is at most 6 partitions x 8 lanes / 30 ms = 1,600 msg/s, so 18,000
+    # messages need at least 11 s: the join comes while every partition has backlog.
+    # Keys by tenant/entity use all 8 lanes; pause_at 100 keeps the revoke drain short.
+    kafka.produce(topic, n=18_000, fix_hot_key=True)
     with run_consumers(
         topic,
         count=2,
-        handler_ms=10,
+        handler_ms=30,
+        pause_at=100,
+        resume_at=50,
         fix_cooperative=True,
         fix_poll_loop=True,
         fix_concurrency=True,
         fix_commit_after=True,
     ) as g:
-        g.wait_processed(1_500, timeout_s=60)
+        _wait_each_partition_handled(g, 6)  # a state: every partition has handled work
         since = g.mark()
         g.add_consumer()  # moves partitions while the consumers are busy
-        g.wait_processed(6_000, timeout_s=90)
+        backlog = 18_000 - len({(r["p"], r["o"]) for r in g.records() if r["ev"] == "done"})
+        assert backlog > 0, "the work ended before the join; the test proves nothing"
+        g.wait_processed(18_000, timeout_s=120)
         recs = g.records()
         committed = kafka.committed(g.group_id, topic)
     revokes = [r for r in recs if r["ev"] == "revoke" and r["t"] >= since]
@@ -84,3 +117,12 @@ def test_revoke_commits_the_handled_watermark(kafka, run_consumers):
             checked += 1
     assert checked >= 1
     assert audit(recs, committed).lost == 0
+
+
+def _wait_each_partition_handled(g, partitions: int) -> None:
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if len({r["p"] for r in g.records() if r["ev"] == "done"}) == partitions:
+            return
+        time.sleep(0.1)
+    raise AssertionError("not every partition handled a message in 30 s")
