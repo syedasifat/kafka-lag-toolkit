@@ -146,7 +146,12 @@ class ConsumerGroup:
 
     def add_consumer(self) -> None:
         self._start()
-        time.sleep(0.5)
+        name = self.members[-1].consumer.s.consumer_name
+        deadline = time.monotonic() + 30
+        while not any(r["ev"] == "assign" and r["c"] == name for r in self.records()):
+            if time.monotonic() > deadline:
+                raise AssertionError(f"{name} did not join in 30s")
+            time.sleep(0.1)
         self.wait_owned(timeout_s=30, quiet_s=1.0)
 
     def mark(self) -> float:
