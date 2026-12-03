@@ -38,6 +38,7 @@ services:
         condition: service_healthy
     environment:
       BOOTSTRAP: kafka:19092
+      HOST_DESC: ${HOST_DESC:-}
     volumes:
       - .:/app
     working_dir: /app

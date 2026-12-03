@@ -2,7 +2,7 @@ import random
 import threading
 import time
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from confluent_kafka import Producer
 
@@ -76,6 +76,7 @@ class LoadProducer:
 class ProduceStats:
     sent: int
     send_lag_p99_ms: float
+    late: list[tuple[float, float]] = field(default_factory=list)  # (s after start, ms)
 
 
 def produce_open_loop(
@@ -87,6 +88,7 @@ def produce_open_loop(
 ) -> ProduceStats:
     """Open loop: event i is due at t0 + i / rate, whatever the consumers do."""
     lags: list[float] = []
+    late: list[tuple[float, float]] = []
     t0 = time.monotonic()
     for i, e in enumerate(events):
         due = t0 + i / rate
@@ -95,9 +97,12 @@ def produce_open_loop(
         now = time.monotonic()
         if now < due:
             time.sleep(due - now)
-        lags.append((time.monotonic() - due) * 1000)
+        lag_ms = (time.monotonic() - due) * 1000
+        lags.append(lag_ms)
+        if lag_ms > 20:
+            late.append((round(due - t0, 3), round(lag_ms, 1)))
         p.send(e)
     p.flush(30)
     lags.sort()
     p99 = lags[min(len(lags) - 1, int(len(lags) * 0.99))] if lags else 0.0
-    return ProduceStats(sent=len(lags), send_lag_p99_ms=p99)
+    return ProduceStats(sent=len(lags), send_lag_p99_ms=p99, late=late)

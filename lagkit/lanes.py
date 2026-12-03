@@ -1,8 +1,8 @@
+import hashlib
 import sys
 import threading
 import time
 import traceback
-import zlib
 from collections import deque
 from collections.abc import Callable, Iterable
 from typing import Any
@@ -32,8 +32,14 @@ class KeyLanes:
         self._pending: dict[int, int] = {}  # waiting plus running, for each partition
         self._closed = False
 
+    def lane_of(self, key: bytes) -> int:
+        # Not crc32: the default partitioner is crc32(key) % partitions, so crc32(key) % lanes
+        # would use only lanes / partitions of the lanes of each partition.
+        digest = hashlib.blake2b(key, digest_size=4).digest()
+        return int.from_bytes(digest, "big") % self.lanes
+
     def submit(self, partition: int, msg: Message, on_done: OnDone) -> None:
-        idx = zlib.crc32(msg.key() or b"") % self.lanes
+        idx = self.lane_of(msg.key() or b"")
         with self._lock:
             lane = self._lanes.get((partition, idx))
             if lane is None:

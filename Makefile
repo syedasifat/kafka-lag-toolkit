@@ -2,6 +2,8 @@
 
 GROUP ?= lagkit
 TOPIC ?= orders
+HOST_DESC ?= $(shell sysctl -n machdep.cpu.brand_string 2>/dev/null || uname -m)
+export HOST_DESC
 
 up:
 	docker compose up -d --wait kafka

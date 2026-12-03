@@ -1,5 +1,6 @@
 import threading
 import time
+import zlib
 from collections import defaultdict
 from dataclasses import dataclass
 
@@ -102,3 +103,12 @@ def test_lanes_raise_throughput(kafka, run_consumers, fix):
         assert took < 4.0  # serial needs at least 8 s; see the ledger
     else:
         assert took >= 7.5
+
+
+def test_lane_choice_does_not_follow_the_partitioner():
+    # The default librdkafka partitioner is crc32(key) % partitions. A lane choice of
+    # crc32(key) % lanes would put the keys of partition 0 of 4 on only 2 of 8 lanes.
+    keys = [k for k in (f"t-{i}".encode() for i in range(400)) if zlib.crc32(k) % 4 == 0]
+    lanes = KeyLanes(8, lambda m: None)
+    assert len({lanes.lane_of(k) for k in keys}) == 8
+    lanes.close()
