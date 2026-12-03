@@ -96,13 +96,14 @@ def test_lanes_raise_throughput(kafka, run_consumers, fix):
     with run_consumers(
         topic, count=1, handler_ms=20, fix_concurrency=fix, fix_commit_after=True
     ) as g:
-        t = time.monotonic()
         g.wait_processed(400, timeout_s=60)
-        took = time.monotonic() - t
+    done = [r["t"] for r in g.records() if r["ev"] == "done"]
+    took = max(done) - min(done)  # handler time only, not the join
+    serial = 400 * 0.020  # one thread, one message at a time
     if fix:
-        assert took < 4.0  # serial needs at least 8 s; see the ledger
+        assert took < 0.5 * serial
     else:
-        assert took >= 7.5
+        assert took >= 0.9 * serial
 
 
 def test_lane_choice_does_not_follow_the_partitioner():
@@ -112,3 +113,42 @@ def test_lane_choice_does_not_follow_the_partitioner():
     lanes = KeyLanes(8, lambda m: None)
     assert len({lanes.lane_of(k) for k in keys}) == 8
     lanes.close()
+
+
+def test_handler_error_skips_on_done_and_calls_on_error():
+    errors, finished = [], []
+
+    def handler(m):
+        if m.offset() == 1:
+            raise ValueError("boom")
+
+    lanes = KeyLanes(1, handler, on_error=lambda p, m, e: errors.append((p, m.offset())))
+    for o in range(3):
+        lanes.submit(0, _Msg(b"k", o), lambda p, o: finished.append(o))
+    assert lanes.join(timeout_s=2)
+    # offset 1 failed: no on_done for it, and the rest of the lane is dropped
+    assert finished == [0] and errors == [(0, 1)] and lanes.pending(0) == 0
+    lanes.close()
+
+
+def test_discard_retires_the_lanes_of_the_partition():
+    lanes = KeyLanes(4, lambda m: None)
+    for o in range(20):
+        lanes.submit(0, _Msg(f"k{o}".encode(), o), lambda p, o: None)
+        lanes.submit(1, _Msg(f"k{o}".encode(), o), lambda p, o: None)
+    assert lanes.join(timeout_s=2)
+    before = lanes.lane_count()
+    lanes.discard([0])
+    assert lanes.lane_count() == before - 4
+    lanes.close()
+
+
+class _Msg:
+    def __init__(self, key: bytes, offset: int) -> None:
+        self._key, self._offset = key, offset
+
+    def key(self):
+        return self._key
+
+    def offset(self):
+        return self._offset

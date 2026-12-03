@@ -25,7 +25,9 @@ def test_pause_control_forgets_revoked_partitions():
 @pytest.mark.parametrize("fix", [False, True])
 def test_slow_burst_and_the_poll_loop(kafka, run_consumers, fix):
     topic = kafka.topic(partitions=2)
-    kafka.produce(topic, n=300, slow_every=150, slow_burst=4, slow_ms=1_000)
+    # All slow messages on one partition, in order: a batch of 100 holds at least 3 of the
+    # 6, so it takes at least 3.6 s, over the 3 s max.poll.interval.ms.
+    kafka.produce(topic, n=300, partition=0, slow_every=150, slow_burst=6, slow_ms=1_200)
     with run_consumers(topic, count=1, handler_ms=1, fix_poll_loop=fix, fix_commit_after=True) as g:
         g.wait_processed(300, timeout_s=90)
     recs = g.records()

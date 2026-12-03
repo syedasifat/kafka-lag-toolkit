@@ -23,8 +23,13 @@ class LagConsumer:
         self.tracker = OffsetTracker()
         self.pause = PauseControl(settings.pause_at, settings.resume_at)
         self.lanes: KeyLanes | None = None
+        self._error: BaseException | None = None
+        self._drained = False
         if settings.fix_concurrency or settings.fix_poll_loop:
-            self.lanes = KeyLanes(settings.lanes if settings.fix_concurrency else 1, self._handle)
+            # FIX_POLL_LOOP alone gives one lane (one thread) for each partition.
+            self.lanes = KeyLanes(
+                settings.lanes if settings.fix_concurrency else 1, self._handle, self._on_error
+            )
         self.c = Consumer(consumer_config(settings))
 
     # --- ownership -------------------------------------------------------------
@@ -43,7 +48,7 @@ class LagConsumer:
         ps = sorted(p.partition for p in parts)
         self.log.write({"ev": "revoke", "parts": ps})
         if self.s.fix_commit_after:
-            if self.lanes is not None:
+            if self.lanes is not None and not self._drained:
                 self.lanes.drain(ps, self.s.drain_timeout_s)
             self._commit_sync(ps)
         self._forget(ps)
@@ -65,13 +70,14 @@ class LagConsumer:
     def _store(self, partition: int) -> None:
         """Store the watermark. Only the poll thread calls this: store_offsets from a lane
         thread can wait behind consume() for a long time in librdkafka."""
-        wm = self.tracker.watermark(partition)
+        wm = self.tracker.peek(partition)
         if wm is None:
             return
         try:
             self.c.store_offsets(offsets=[TopicPartition(self.s.topic, partition, wm)])
         except KafkaException:
-            pass  # the partition is not assigned any more
+            return  # not stored: the next call tries the same watermark again
+        self.tracker.confirm(partition, wm)
 
     def _on_done(self, partition: int, offset: int) -> None:
         if not self.s.fix_commit_after:
@@ -83,10 +89,19 @@ class LagConsumer:
             self._store(p)
         try:
             self.c.commit(asynchronous=False)
-        except KafkaException:
-            pass  # nothing new to commit
+        except KafkaException as exc:
+            if exc.args[0].code() != KafkaError._NO_OFFSET:  # nothing new to commit is fine
+                self.log.write({"ev": "commit_error", "parts": ps, "error": str(exc)})
 
     # --- work ------------------------------------------------------------------
+    def _on_error(self, partition: int, msg: Message, exc: BaseException) -> None:
+        """A handler error stops the consumer in both modes, so the failure is loud."""
+        self.log.write(
+            {"ev": "handler_error", "p": partition, "o": msg.offset(), "error": repr(exc)}
+        )
+        if self._error is None:
+            self._error = exc
+
     def _handle(self, msg: Message) -> None:
         e = decode(msg.value())
         time.sleep((e.slow_ms if e.slow_ms > 0 else self.s.handler_ms) / 1000)
@@ -121,7 +136,11 @@ class LagConsumer:
         """Unsafe: the poll thread waits for the whole batch before it polls again."""
         if self.lanes is None:
             for m in msgs:
-                self._handle(m)
+                try:
+                    self._handle(m)
+                except Exception as exc:
+                    self._on_error(m.partition(), m, exc)
+                    raise
                 self._on_done(m.partition(), m.offset())
                 if self.s.fix_commit_after:
                     self._store(m.partition())  # this is the poll thread
@@ -160,6 +179,8 @@ class LagConsumer:
         )
         try:
             while not stop.is_set():
+                if self._error is not None:
+                    raise RuntimeError("a handler failed; the consumer stops") from self._error
                 msgs = self._poll()
                 if self.s.fix_commit_after:
                     for m in msgs:
@@ -178,6 +199,7 @@ class LagConsumer:
         owned = sorted(self.assignment())
         if self.lanes is not None:
             self.lanes.drain(owned, self.s.drain_timeout_s)  # a clean stop finishes the work
+            self._drained = True  # the revoke in c.close() does not drain a second time
         if self.s.fix_commit_after:
             self._commit_sync(owned)
         self.c.close()
@@ -192,8 +214,10 @@ def main() -> None:
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
-    LagConsumer(s, log).run(stop)
-    log.close()
+    try:
+        LagConsumer(s, log).run(stop)  # run() stops the lane threads before it returns
+    finally:
+        log.close()
 
 
 if __name__ == "__main__":

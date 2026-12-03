@@ -9,6 +9,7 @@ from typing import Any
 
 Message = Any  # any object with key(), offset(), partition(), value()
 OnDone = Callable[[int, int], None]
+OnError = Callable[[int, Message, BaseException], None]
 
 
 class _Lane:
@@ -16,6 +17,7 @@ class _Lane:
         self.queue: deque[tuple[Message, OnDone]] = deque()
         self.cv = threading.Condition(lock)
         self.thread: threading.Thread | None = None
+        self.retired = False
 
 
 class KeyLanes:
@@ -23,9 +25,15 @@ class KeyLanes:
     lane, and each lane is one thread with a FIFO queue, so one key never runs twice at
     the same time and finishes in offset order."""
 
-    def __init__(self, lanes: int, handler: Callable[[Message], None]) -> None:
+    def __init__(
+        self,
+        lanes: int,
+        handler: Callable[[Message], None],
+        on_error: OnError | None = None,
+    ) -> None:
         self.lanes = lanes
         self.handler = handler
+        self.on_error = on_error
         self._lock = threading.Lock()
         self._idle = threading.Condition(self._lock)
         self._lanes: dict[tuple[int, int], _Lane] = {}
@@ -55,19 +63,29 @@ class KeyLanes:
     def _work(self, partition: int, lane: _Lane) -> None:
         while True:
             with self._lock:
-                while not lane.queue and not self._closed:
+                while not lane.queue and not self._closed and not lane.retired:
                     lane.cv.wait()
                 if not lane.queue:
                     return
                 msg, on_done = lane.queue.popleft()
+            failed = False
             try:
                 self.handler(msg)
                 on_done(partition, msg.offset())
-            except Exception:
+            except Exception as exc:
+                # A failed message never reaches on_done, so its offset stays open and
+                # the watermark stops below it. The rest of the lane is dropped, so the
+                # order of the key stays. The owner decides to stop (see on_error).
+                failed = True
                 traceback.print_exc(file=sys.stderr)
+                if self.on_error is not None:
+                    self.on_error(partition, msg, exc)
             finally:
                 with self._lock:
                     self._pending[partition] -= 1
+                    if failed:
+                        self._pending[partition] -= len(lane.queue)
+                        lane.queue.clear()
                     self._idle.notify_all()
 
     def pending(self, partition: int) -> int:
@@ -93,17 +111,25 @@ class KeyLanes:
         self._wait(list(partitions), timeout_s)
 
     def discard(self, partitions: Iterable[int]) -> int:
+        """Drop the waiting messages of the partitions and retire their lanes. A lane
+        thread ends after its running message; a later assign starts new lanes."""
         ps = set(partitions)
         removed = 0
         with self._lock:
-            for (p, _), lane in self._lanes.items():
-                if p in ps and lane.queue:
-                    n = len(lane.queue)
-                    lane.queue.clear()
-                    self._pending[p] -= n
-                    removed += n
+            for key in [k for k in self._lanes if k[0] in ps]:
+                lane = self._lanes.pop(key)
+                n = len(lane.queue)
+                lane.queue.clear()
+                self._pending[key[0]] -= n
+                removed += n
+                lane.retired = True
+                lane.cv.notify_all()
             self._idle.notify_all()
         return removed
+
+    def lane_count(self) -> int:
+        with self._lock:
+            return len(self._lanes)
 
     def close(self) -> None:
         with self._lock:
@@ -112,6 +138,7 @@ class KeyLanes:
                 lane.queue.clear()
                 lane.cv.notify_all()
             threads = [lane.thread for lane in self._lanes.values()]
+        deadline = time.monotonic() + 5  # one deadline for all lanes, not 5 s each
         for t in threads:
             if t is not None:
-                t.join(timeout=5)
+                t.join(timeout=max(0.0, deadline - time.monotonic()))

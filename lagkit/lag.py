@@ -13,7 +13,7 @@ class PartitionLag:
     committed: int | None
     end: int
     lag: int
-    lag_s: float
+    lag_s: float | None  # None: lag > 0, but no message was found to read its age
 
 
 def compute_lag(
@@ -24,13 +24,20 @@ def compute_lag(
     oldest_ts_ms: int | None,
     now_s: float,
 ) -> PartitionLag:
-    start = committed if committed is not None else low
+    start = first_unread(committed, low)
     lag = max(0, end - start)
-    if lag == 0 or oldest_ts_ms is None:
-        lag_s = 0.0
-    else:
-        lag_s = max(0.0, now_s - oldest_ts_ms / 1000)
+    if lag == 0:
+        return PartitionLag(partition, committed, end, 0, 0.0)
+    if oldest_ts_ms is None:
+        return PartitionLag(partition, committed, end, lag, None)
+    lag_s = max(0.0, now_s - oldest_ts_ms / 1000)
     return PartitionLag(partition, committed, end, lag, round(lag_s, 3))
+
+
+def first_unread(committed: int | None, low: int) -> int:
+    """Retention or delete_records can remove the committed offset: the group then
+    starts at the low watermark."""
+    return low if committed is None else max(committed, low)
 
 
 class LagReader:
@@ -50,6 +57,7 @@ class LagReader:
                 "enable.auto.commit": False,
                 "enable.auto.offset.store": False,
                 "queued.min.messages": 1,
+                "auto.offset.reset": "earliest",
             }
         )
         md = self._group.list_topics(topic, timeout=10).topics[topic]
@@ -63,8 +71,11 @@ class LagReader:
         deadline = time.monotonic() + timeout_s
         while len(found) < len(starts) and time.monotonic() < deadline:
             for m in self._peek.consume(num_messages=100, timeout=0.2):
-                if m.error() is None and m.offset() == starts.get(m.partition()):
-                    found[m.partition()] = m.timestamp()[1]
+                # The first message at or after the start: the start offset can be a
+                # compacted record or a transaction marker, which a consumer never gets.
+                p = m.partition()
+                if m.error() is None and p not in found and m.offset() >= starts.get(p, 0):
+                    found[p] = m.timestamp()[1]
         self._peek.unassign()
         return found
 
@@ -80,7 +91,7 @@ class LagReader:
         }
         starts = {}
         for p, (low, high) in marks.items():
-            start = committed[p] if committed[p] is not None else low
+            start = first_unread(committed[p], low)
             if high > start:
                 starts[p] = start
         oldest = self._oldest_timestamps(starts)
@@ -93,6 +104,10 @@ class LagReader:
     def close(self) -> None:
         self._group.close()
         self._peek.close()
+
+
+def _label(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
 
 
 def render_prometheus(group: str, topic: str, lags: list[PartitionLag]) -> str:
@@ -108,6 +123,7 @@ def render_prometheus(group: str, topic: str, lags: list[PartitionLag]) -> str:
         out.append(f"# HELP {name} {help_text}")
         out.append(f"# TYPE {name} gauge")
         for p in lags:
-            labels = f'group="{group}",topic="{topic}",partition="{p.partition}"'
-            out.append(f"{name}{{{labels}}} {getattr(p, attr)}")
+            labels = f'group="{_label(group)}",topic="{_label(topic)}",partition="{p.partition}"'
+            value = getattr(p, attr)
+            out.append(f"{name}{{{labels}}} {'NaN' if value is None else value}")
     return "\n".join(out) + "\n"

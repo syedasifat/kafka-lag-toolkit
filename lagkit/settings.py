@@ -16,7 +16,7 @@ class Settings:
     fix_concurrency: bool = False
     fix_poll_loop: bool = False
     fix_cooperative: bool = False
-    fix_hot_key: bool = False
+    fix_hot_key: bool = False  # only the producer reads it; the consumer does not
     fix_commit_after: bool = False
     handler_ms: int = 10
     lanes: int = 8

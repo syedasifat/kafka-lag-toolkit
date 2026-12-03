@@ -47,3 +47,33 @@ def test_cli_show_json(kafka, capsys):
         rows == [{"partition": 0, "committed": None, "end": 3, "lag": 3, "lag_s": rows[0]["lag_s"]}]
         and rows[0]["lag_s"] >= 0.0
     )
+
+
+def test_lag_after_delete_records(kafka):
+    from confluent_kafka import TopicPartition
+    from confluent_kafka.admin import AdminClient
+
+    from lagkit.settings import client_config
+
+    topic = kafka.topic(partitions=1)
+    kafka.produce(topic, n=100, partition=0)
+    kafka.commit("g-del", topic, {0: 10})
+    admin = AdminClient(client_config(kafka.bootstrap))
+    for f in admin.delete_records([TopicPartition(topic, 0, 50)]).values():
+        f.result(timeout=10)
+    reader = LagReader(kafka.bootstrap, "g-del", topic)
+    (p,) = reader.read(now_s=time.time() + 1)
+    reader.close()
+    assert p.lag == 50 and p.lag_s is not None and p.lag_s > 0
+
+
+def test_lag_seconds_unknown_is_nan_not_zero():
+    p = compute_lag(partition=0, committed=5, low=0, end=9, oldest_ts_ms=None, now_s=1.0)
+    assert p.lag == 4 and p.lag_s is None
+    assert "} NaN" in render_prometheus("g", "t", [p])
+    assert compute_lag(0, committed=5, low=8, end=9, oldest_ts_ms=None, now_s=1.0).lag == 1
+
+
+def test_prometheus_escapes_label_values():
+    text = render_prometheus('g"x\\', "t", [PartitionLag(0, 1, 1, 0, 0.0)])
+    assert 'group="g\\"x\\\\"' in text

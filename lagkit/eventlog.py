@@ -13,6 +13,8 @@ class EventLog:
         self._fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
 
     def write(self, record: dict) -> None:
+        if self._fd < 0:
+            return
         line = {"t": time.time(), "c": self.name, **record}
         os.write(self._fd, (json.dumps(line, separators=(",", ":")) + "\n").encode())
 

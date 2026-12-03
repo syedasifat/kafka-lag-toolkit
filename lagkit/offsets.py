@@ -41,7 +41,9 @@ class OffsetTracker:
             if st.max_done is None or offset > st.max_done:
                 st.max_done = offset
 
-    def watermark(self, partition: int) -> int | None:
+    def peek(self, partition: int) -> int | None:
+        """The new watermark, or None. It does not change the state: the caller calls
+        confirm() only after the store succeeds, so a failed store can try again."""
         with self._lock:
             st = self._parts.get(partition)
             if st is None:
@@ -54,10 +56,19 @@ class OffsetTracker:
                 candidate = st.max_done + 1
             else:
                 return None
-            if candidate <= st.last:
-                return None
-            st.last = candidate
-            return candidate
+            return candidate if candidate > st.last else None
+
+    def confirm(self, partition: int, offset: int) -> None:
+        with self._lock:
+            st = self._parts.get(partition)
+            if st is not None and offset > st.last:
+                st.last = offset
+
+    def watermark(self, partition: int) -> int | None:
+        wm = self.peek(partition)
+        if wm is not None:
+            self.confirm(partition, wm)
+        return wm
 
     def drop(self, partitions: Iterable[int]) -> None:
         with self._lock:

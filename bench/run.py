@@ -90,6 +90,11 @@ class Fleet:
                 p.wait()
 
 
+def _max_age(lags) -> float:
+    # A partition without a readable age (None) adds no sample.
+    return max((p.lag_s for p in lags if p.lag_s is not None), default=0.0)
+
+
 def _produce(topic: str, hot_key: bool, sc: Scenario, box) -> None:
     producer = LoadProducer(BOOTSTRAP, topic, fix_hot_key=hot_key)
     n = int(sc.rate * sc.duration_s) + 1
@@ -154,13 +159,13 @@ def run_once(sc: Scenario, fix: bool) -> RunResult:
         if now >= end:
             break
         lags = reader.read(now)
-        samples.append((now - t0, sum(p.lag for p in lags), max(p.lag_s for p in lags)))
+        samples.append((now - t0, sum(p.lag for p in lags), _max_age(lags)))
         tick += SAMPLE_S
         time.sleep(max(0.0, min(tick, end) - time.time()))
     ps: ProduceStats = box.get(timeout=60)
     prod.join()
     final = reader.read(time.time())
-    samples.append((time.time() - t0, sum(p.lag for p in final), max(p.lag_s for p in final)))
+    samples.append((time.time() - t0, sum(p.lag for p in final), _max_age(final)))
     t_end = time.time()
 
     fleet.stop()

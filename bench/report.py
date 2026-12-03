@@ -44,7 +44,7 @@ LABELS = {
     "lost": "Lost messages",
     "duplicates": "Duplicate messages",
     "tenant_order_violations": "Order violations by tenant",
-    "entity_order_violations": "Order violations by entity",
+    "entity_order_violations": "Check: order violations by entity (0 = kept)",
     "send_lag_p99_ms": "Producer send lag p99 (ms)",
     "seconds": "Run seconds",
 }

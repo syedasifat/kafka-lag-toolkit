@@ -175,7 +175,8 @@ def run_consumers(kafka):
         try:
             for _ in range(count):
                 g._start()
-            g.wait_owned(timeout_s=30)
+            # quiet_s: the cooperative protocol assigns in two rounds; wait for the second.
+            g.wait_owned(timeout_s=30, quiet_s=1.0)
             yield g
         finally:
             g.shutdown()
