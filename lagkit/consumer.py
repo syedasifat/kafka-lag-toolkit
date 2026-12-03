@@ -8,6 +8,7 @@ from lagkit.eventlog import EventLog
 from lagkit.lanes import KeyLanes
 from lagkit.messages import decode
 from lagkit.offsets import OffsetTracker
+from lagkit.pause import PauseControl
 from lagkit.settings import Settings, consumer_config
 
 
@@ -20,7 +21,7 @@ class LagConsumer:
         self._last_poll: float | None = None
         self.max_poll_gap_ms = 0.0
         self.tracker = OffsetTracker()
-        self._store_lock = threading.Lock()
+        self.pause = PauseControl(settings.pause_at, settings.resume_at)
         self.lanes: KeyLanes | None = None
         if settings.fix_concurrency or settings.fix_poll_loop:
             self.lanes = KeyLanes(settings.lanes if settings.fix_concurrency else 1, self._handle)
@@ -34,6 +35,7 @@ class LagConsumer:
     def _on_assign(self, consumer: Consumer, parts: list) -> None:
         ps = sorted(p.partition for p in parts)
         self.log.write({"ev": "assign", "parts": ps})
+        self.pause.forget(ps)  # a new partition never starts paused
         with self._owned_lock:
             self._owned.update(ps)
 
@@ -47,10 +49,10 @@ class LagConsumer:
         self._forget(ps)
 
     def _forget(self, ps: list[int]) -> None:
-        with self._store_lock:
-            self.tracker.drop(ps)
+        self.tracker.drop(ps)
         if self.lanes is not None:
             self.lanes.discard(ps)
+        self.pause.forget(ps)
         with self._owned_lock:
             self._owned.difference_update(ps)
 
@@ -61,7 +63,8 @@ class LagConsumer:
 
     # --- offsets ---------------------------------------------------------------
     def _store(self, partition: int) -> None:
-        """Store the watermark. The caller holds _store_lock."""
+        """Store the watermark. Only the poll thread calls this: store_offsets from a lane
+        thread can wait behind consume() for a long time in librdkafka."""
         wm = self.tracker.watermark(partition)
         if wm is None:
             return
@@ -73,14 +76,11 @@ class LagConsumer:
     def _on_done(self, partition: int, offset: int) -> None:
         if not self.s.fix_commit_after:
             return
-        with self._store_lock:
-            self.tracker.done(partition, offset)
-            self._store(partition)
+        self.tracker.done(partition, offset)  # a dropped partition ignores this
 
     def _commit_sync(self, ps: list[int]) -> None:
-        with self._store_lock:
-            for p in ps:
-                self._store(p)
+        for p in ps:
+            self._store(p)
         try:
             self.c.commit(asynchronous=False)
         except KafkaException:
@@ -117,6 +117,40 @@ class LagConsumer:
                 self.log.write({"ev": "poll_exceeded"})
         return good
 
+    def _handle_inline(self, msgs: list[Message]) -> None:
+        """Unsafe: the poll thread waits for the whole batch before it polls again."""
+        if self.lanes is None:
+            for m in msgs:
+                self._handle(m)
+                self._on_done(m.partition(), m.offset())
+                if self.s.fix_commit_after:
+                    self._store(m.partition())  # this is the poll thread
+        else:
+            for m in msgs:
+                self.lanes.submit(m.partition(), m, self._on_done)
+            self.lanes.join(timeout_s=3600)
+
+    def _dispatch(self, msgs: list[Message]) -> None:
+        """Fix 2: hand the messages to the lanes and return to poll at once.
+        Pause a partition with too many waiting messages, so memory stays bounded."""
+        assert self.lanes is not None
+        for m in msgs:
+            self.lanes.submit(m.partition(), m, self._on_done)
+        pause, resume = [], []
+        for p in sorted(self.assignment()):
+            action = self.pause.update(p, self.lanes.pending(p))
+            if action == "pause":
+                pause.append(TopicPartition(self.s.topic, p))
+            elif action == "resume":
+                resume.append(TopicPartition(self.s.topic, p))
+        try:
+            if pause:
+                self.c.pause(pause)
+            if resume:
+                self.c.resume(resume)
+        except KafkaException:
+            pass  # a rebalance took the partition away
+
     def run(self, stop: threading.Event) -> None:
         self.c.subscribe(
             [self.s.topic],
@@ -130,14 +164,13 @@ class LagConsumer:
                 if self.s.fix_commit_after:
                     for m in msgs:
                         self.tracker.add(m.partition(), m.offset())
-                if self.lanes is None:
-                    for m in msgs:
-                        self._handle(m)
-                        self._on_done(m.partition(), m.offset())
+                if self.s.fix_poll_loop:
+                    self._dispatch(msgs)
                 else:
-                    for m in msgs:
-                        self.lanes.submit(m.partition(), m, self._on_done)
-                    self.lanes.join(timeout_s=3600)
+                    self._handle_inline(msgs)
+                if self.s.fix_commit_after:
+                    for p in sorted(self.assignment()):
+                        self._store(p)
         finally:
             self.close()
 
