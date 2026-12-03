@@ -1,4 +1,6 @@
 import os
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -50,6 +52,15 @@ class KafkaHandle:
         for e in make_events(n, **kw):
             p.send(e, partition)
         assert p.flush(30) == 0
+
+    def end_offsets(self, topic: str) -> dict[int, int]:
+        c = self._group_client(f"g-ends-{uuid.uuid4().hex}")
+        n = partition_count(self.bootstrap, topic)
+        ends = {
+            p: c.get_watermark_offsets(TopicPartition(topic, p), timeout=10)[1] for p in range(n)
+        }
+        c.close()
+        return ends
 
     def _group_client(self, group: str) -> Consumer:
         return Consumer(
@@ -165,3 +176,58 @@ def run_consumers(kafka):
             g.shutdown()
 
     return _run
+
+
+def wait_for_done(events_dir: str, at_least: int, timeout_s: float) -> None:
+    deadline = time.monotonic() + timeout_s
+    got = 0
+    while time.monotonic() < deadline:
+        got = len({(r["p"], r["o"]) for r in read_logs(events_dir) if r["ev"] == "done"})
+        if got >= at_least:
+            return
+        time.sleep(0.2)
+    raise AssertionError(f"{got} done records, wanted {at_least}, in {timeout_s}s")
+
+
+def wait_for_committed_end(kafka: KafkaHandle, group: str, topic: str, timeout_s: float) -> None:
+    ends = kafka.end_offsets(topic)
+    deadline = time.monotonic() + timeout_s
+    got: dict[int, int] = {}
+    while time.monotonic() < deadline:
+        got = kafka.committed(group, topic)
+        if all(got.get(p, -1) >= e for p, e in ends.items()):
+            return
+        time.sleep(0.2)
+    raise AssertionError(f"committed {got}, end {ends}, after {timeout_s}s")
+
+
+@pytest.fixture
+def spawn_consumer(kafka):
+    procs: list[subprocess.Popen] = []
+
+    def _spawn(topic: str, group: str, events_dir: str, **env) -> subprocess.Popen:
+        name = env.get("CONSUMER_NAME", f"c-{len(procs)}")
+        full = {
+            **os.environ,
+            "BOOTSTRAP": kafka.bootstrap,
+            "TOPIC": topic,
+            "GROUP": group,
+            "CONSUMER_NAME": name,
+            "EVENTS_PATH": f"{events_dir}/{name}.jsonl",
+            **{k: str(v) for k, v in env.items()},
+        }
+        with open(f"{events_dir}/{name}.stderr", "ab") as err:
+            p = subprocess.Popen(
+                [sys.executable, "-m", "lagkit.consumer"],
+                env=full,
+                stdout=subprocess.DEVNULL,
+                stderr=err,
+            )
+        procs.append(p)
+        return p
+
+    yield _spawn
+    for p in procs:
+        if p.poll() is None:
+            p.kill()
+            p.wait()

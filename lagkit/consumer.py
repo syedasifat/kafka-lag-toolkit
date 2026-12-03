@@ -2,10 +2,11 @@ import signal
 import threading
 import time
 
-from confluent_kafka import Consumer, KafkaError, Message
+from confluent_kafka import Consumer, KafkaError, KafkaException, Message, TopicPartition
 
 from lagkit.eventlog import EventLog
 from lagkit.messages import decode
+from lagkit.offsets import OffsetTracker
 from lagkit.settings import Settings, consumer_config
 
 
@@ -17,6 +18,8 @@ class LagConsumer:
         self._owned_lock = threading.Lock()
         self._last_poll: float | None = None
         self.max_poll_gap_ms = 0.0
+        self.tracker = OffsetTracker()
+        self._store_lock = threading.Lock()
         self.c = Consumer(consumer_config(settings))
 
     # --- ownership -------------------------------------------------------------
@@ -33,14 +36,47 @@ class LagConsumer:
     def _on_revoke(self, consumer: Consumer, parts: list) -> None:
         ps = sorted(p.partition for p in parts)
         self.log.write({"ev": "revoke", "parts": ps})
+        if self.s.fix_commit_after:
+            self._commit_sync(ps)
+        self._forget(ps)
+
+    def _forget(self, ps: list[int]) -> None:
+        with self._store_lock:
+            self.tracker.drop(ps)
         with self._owned_lock:
             self._owned.difference_update(ps)
 
     def _on_lost(self, consumer: Consumer, parts: list) -> None:
         ps = sorted(p.partition for p in parts)
         self.log.write({"ev": "lost", "parts": ps})
-        with self._owned_lock:
-            self._owned.difference_update(ps)
+        self._forget(ps)  # the group gave the partitions away: never commit for them
+
+    # --- offsets ---------------------------------------------------------------
+    def _store(self, partition: int) -> None:
+        """Store the watermark. The caller holds _store_lock."""
+        wm = self.tracker.watermark(partition)
+        if wm is None:
+            return
+        try:
+            self.c.store_offsets(offsets=[TopicPartition(self.s.topic, partition, wm)])
+        except KafkaException:
+            pass  # the partition is not assigned any more
+
+    def _on_done(self, partition: int, offset: int) -> None:
+        if not self.s.fix_commit_after:
+            return
+        with self._store_lock:
+            self.tracker.done(partition, offset)
+            self._store(partition)
+
+    def _commit_sync(self, ps: list[int]) -> None:
+        with self._store_lock:
+            for p in ps:
+                self._store(p)
+        try:
+            self.c.commit(asynchronous=False)
+        except KafkaException:
+            pass  # nothing new to commit
 
     # --- work ------------------------------------------------------------------
     def _handle(self, msg: Message) -> None:
@@ -82,12 +118,19 @@ class LagConsumer:
         )
         try:
             while not stop.is_set():
-                for m in self._poll():
+                msgs = self._poll()
+                if self.s.fix_commit_after:
+                    for m in msgs:
+                        self.tracker.add(m.partition(), m.offset())
+                for m in msgs:
                     self._handle(m)
+                    self._on_done(m.partition(), m.offset())
         finally:
             self.close()
 
     def close(self) -> None:
+        if self.s.fix_commit_after:
+            self._commit_sync(sorted(self.assignment()))
         self.c.close()
         self.log.write({"ev": "stats", "max_poll_gap_ms": round(self.max_poll_gap_ms, 1)})
 
