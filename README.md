@@ -7,29 +7,29 @@ Each fix has an on/off switch. `make bench` runs each scenario with the fix off 
 <!-- results:start -->
 | # | Problem | Fix (switch) | Measure | Fix off | Fix on |
 |---|---|---|---|---|---|
-| 1 | Slow handler, one message at a time for each partition | Key lanes: 8 for each partition, offsets committed in order (`FIX_CONCURRENCY`) | Peak lag (messages) | 5,189 | 344 |
-| | | | Peak lag (seconds) | 16.4 | 0.9 |
-| | | | Final lag (messages) | 4,200 | 0 |
-| | | | Throughput (unique msg/s) | 194 | 333 |
-| 2 | The poll loop blocks past max.poll.interval.ms | Poll thread only polls; pause and resume at 500 and 250 waiting (`FIX_POLL_LOOP`) | Rebalances | 10 | 0 |
-| | | | Duplicate messages | 624 | 0 |
-| | | | Peak lag (messages) | 1,769 | 504 |
-| 3 | An eager rebalance stops every partition | The cooperative-sticky assignor (`FIX_COOPERATIVE`) | Partition-seconds without an owner | 109.7 | 25.6 |
-| | | | Rebalances | 10 | 8 |
-| | | | Peak lag (messages) | 5,043 | 3,512 |
-| 4 | One hot key: 50 % of the messages from one tenant | Key by tenant/entity (`FIX_HOT_KEY`) | Peak lag (messages) | 8,708 | 879 |
-| | | | Final lag (messages) | 8,116 | 0 |
-| | | | Final lag (seconds) | 22.7 | 0.0 |
-| | | | Order violations by tenant | 0 | 9,743 |
-| | | | Order violations by entity | 0 | 0 |
-| 5 | Auto-commit stores the offset at poll time | Store the offset after the handler finishes (`FIX_COMMIT_AFTER`) | Lost messages | 383 | 0 |
-| | | | Duplicate messages | 669 | 1,182 |
-| | | | Final lag (messages) | 0 | 1,082 |
+| 1 | Slow handler, one message at a time for each partition | Key lanes: 8 for each partition, offsets committed in order (`FIX_CONCURRENCY`) | Peak lag (messages) | 5,150 | 354 |
+| | | | Peak lag (seconds) | 16.0 | 0.9 |
+| | | | Final lag (messages) | 4,190 | 0 |
+| | | | Throughput (unique msg/s) | 195 | 333 |
+| 2 | The poll loop blocks past max.poll.interval.ms | Poll thread only polls; pause and resume at 500 and 250 waiting (`FIX_POLL_LOOP`) | Rebalances | 9 | 0 |
+| | | | Duplicate messages | 595 | 0 |
+| | | | Peak lag (messages) | 2,111 | 462 |
+| 3 | An eager rebalance stops every partition | The cooperative-sticky assignor (`FIX_COOPERATIVE`) | Partition-seconds without an owner | 98.6 | 13.6 |
+| | | | Rebalances | 8 | 6 |
+| | | | Peak lag (messages) | 5,300 | 3,732 |
+| 4 | One hot key: 50 % of the messages from one tenant | Key by tenant/entity (`FIX_HOT_KEY`) | Peak lag (messages) | 8,746 | 665 |
+| | | | Final lag (messages) | 7,982 | 0 |
+| | | | Final lag (seconds) | 23.0 | 0.0 |
+| | | | Order violations by tenant | 0 | 9,339 |
+| | | | Check: order violations by entity (0 = kept) | 0 | 0 |
+| 5 | Auto-commit stores the offset at poll time | Store the offset after the handler finishes (`FIX_COMMIT_AFTER`) | Lost messages | 571 | 0 |
+| | | | Duplicate messages | 710 | 1,390 |
+| | | | Final lag (messages) | 0 | 543 |
 <!-- results:end -->
 
-The table comes from one run on a laptop, inside a Docker VM that other containers also use. The machine details are in [RESULTS.md](RESULTS.md). It is the third full run: in the first two runs, the producer fell behind its schedule in some rows, so the runner marked those rows `producer overloaded`. Other runs give different numbers. The direction of each result is the claim, not the exact value.
+The table comes from one run on a laptop, inside a Docker VM that other containers also use. The machine details are in [RESULTS.md](RESULTS.md). In earlier runs, the producer sometimes fell behind its schedule, and the runner marked that row `producer overloaded`; no row in this run has that mark. Other runs give different numbers. The direction of each result is the claim, not the exact value.
 
-Two rows need a note. In row 4, the fix on shows order violations by tenant: re-keying removes the order between the entities of one tenant. In row 5, the final lag is lower with the fix off. That is not a better result: the committed offsets ran ahead of the handled messages, so the lag tool cannot see the backlog that a crash loses. The [case study](CASE_STUDY.md) explains each problem, how to detect it, the fix, and what the fix does not do.
+Three rows need a note. In row 2, the fix also moves the work to one thread for each partition, so part of the lower peak lag comes from that; the rebalance and duplicate rows come from the poll loop. In row 4, the fix on shows order violations by tenant: re-keying removes the order between the entities of one tenant. In row 5, the final lag is lower with the fix off. That is not a better result: the committed offsets ran ahead of the handled messages, so the lag tool cannot see the backlog that a crash loses. The final lag with the fix on is real backlog from the last kill at 25 s (session timeout plus the messages handled again); it falls, but the 5 s drain is too short to reach 0. The [case study](CASE_STUDY.md) explains each problem, how to detect it, the fix, and what the fix does not do.
 
 ## Quick start
 
@@ -51,7 +51,7 @@ The runner runs in a container on the Compose network (`make bench` builds it). 
 ```bash
 uv run klag show --group my-group --topic orders
 uv run klag show --group my-group --topic orders --json
-uv run klag serve --group my-group --topic orders --port 59108   # GET /metrics
+uv run klag serve --group my-group --topic orders --host 127.0.0.1 --port 59108   # GET /metrics
 ```
 
 Example output: the group of the scenario 4 run with the fix off, read after the run ended. One partition holds the lag of the hot key. `LAG_S` also counts the time since the run ended.
@@ -70,8 +70,8 @@ PARTITION   COMMITTED         END       LAG     LAG_S
 ```
 
 - **Lag in messages** is the end offset minus the committed offset. When the group has no commit, the tool uses the first offset of the partition.
-- **Lag in seconds** is the age of the oldest message that is not committed. The tool reads that one message with a consumer that does not join the group.
-- `klag serve` gives `kafka_consumer_group_lag_messages` and `kafka_consumer_group_lag_seconds` with the labels `group`, `topic` and `partition`, in Prometheus text format. It uses the standard library HTTP server.
+- **Lag in seconds** is the age of the oldest message that is not committed. The tool reads that one message with a consumer that does not join the group. When the committed offset no longer exists (retention, `delete_records`), the tool starts at the first offset of the partition. When it finds no message, it shows `-` (JSON `null`, Prometheus `NaN`), not 0.
+- `klag serve` gives `kafka_consumer_group_lag_messages` and `kafka_consumer_group_lag_seconds` with the labels `group`, `topic` and `partition`, in Prometheus text format. It uses the standard library HTTP server. It returns 503 when it cannot read the lag.
 
 Lag from committed offsets has two blind spots. The [case study](CASE_STUDY.md#two-blind-spots-of-lag-from-committed-offsets) explains them.
 
@@ -86,6 +86,8 @@ Each environment variable turns on one fix. The value `1` turns on the fix. The 
 | `FIX_COOPERATIVE` | The `cooperative-sticky` assignor instead of `range`. A rebalance revokes only the partitions that move. |
 | `FIX_HOT_KEY` | The producer keys each message by `tenant/entity` instead of `tenant`. |
 | `FIX_COMMIT_AFTER` | `enable.auto.offset.store=false`. The consumer stores an offset only after the handler finishes. A revoke drains the lanes for up to 2 s and commits synchronously. |
+
+A handler error stops the consumer, with or without key lanes. The consumer writes a `handler_error` event, does not commit the failed offset, and exits with an error. The next owner handles the message again.
 
 Other settings: `BOOTSTRAP` (default `localhost:59092`), `TOPIC`, `GROUP`, `HANDLER_MS` (default 10), `BATCH_SIZE` (default 100). The consumer uses a 3 s session timeout and a 3 s `max.poll.interval.ms`.
 

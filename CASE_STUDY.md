@@ -2,7 +2,7 @@
 
 This case study uses one Kafka consumer program. A message is an event of an `entity` (for example an order) that belongs to a `tenant` (a customer). The handler sleeps for a fixed time, which stands for an I/O call. Each fix has a switch. The runner runs each scenario with the fix off and then on, on the same load and the same machine.
 
-All numbers come from [RESULTS.md](RESULTS.md). They come from one run on a laptop (Apple M4 Pro), inside a Docker VM with 8 CPUs that other containers also use. It is the third full run: in the first two runs, the producer fell behind its schedule in some rows. Another run gives different numbers. The direction of each result is the claim, not the exact value.
+All numbers come from [RESULTS.md](RESULTS.md). They come from one run on a laptop (Apple M4 Pro), inside a Docker VM with 8 CPUs that other containers also use. In earlier runs, the producer sometimes fell behind its schedule in a row; in this run no row has that mark. Another run gives different numbers. The direction of each result is the claim, not the exact value.
 
 ## How the measurement works
 
@@ -35,10 +35,10 @@ Kafka keeps a committed offset for each partition and group. A consumer that sta
 
 | | Fix off | Fix on |
 |---|---|---|
-| Peak lag (messages) | 5,189 | 344 |
-| Peak lag (seconds) | 16.4 | 0.9 |
-| Final lag (messages) | 4,200 | 0 |
-| Throughput (unique msg/s) | 194 | 333 |
+| Peak lag (messages) | 5,150 | 354 |
+| Peak lag (seconds) | 16.0 | 0.9 |
+| Final lag (messages) | 4,190 | 0 |
+| Throughput (unique msg/s) | 195 | 333 |
 
 With the fix on, the throughput is the produce rate over the run plus the 5 s drain, because the consumer handles every message.
 
@@ -52,18 +52,20 @@ With the fix on, the throughput is the produce rate over the run plus the 5 s dr
 
 **How to detect it.** The consumer gets the `_MAX_POLL_EXCEEDED` error, and the rebalance count goes up without a deploy or a crash. Duplicates go up at the same time. The broker log shows members that leave and join the group.
 
-**Fix** (`FIX_POLL_LOOP`). The poll thread only polls and gives the messages to the lanes. It polls at least every 100 ms. Memory must stay bounded, so the consumer pauses a partition when 500 messages wait for it and resumes it at 250. A paused partition stays in the group; it only stops fetching.
+**Fix** (`FIX_POLL_LOOP`). The poll thread only polls and gives the messages to the lanes. It calls `consume()` again right after it hands off a batch, and `consume()` waits for at most 100 ms when no message waits. Memory must stay bounded, so the consumer pauses a partition when 500 messages wait for it and resumes it at 250. A paused partition stays in the group; it only stops fetching.
+
+This fix also moves the work off the poll thread: with `FIX_CONCURRENCY` off, each partition gets one lane (one thread), so the partitions run in parallel. Part of the lower peak lag comes from that change, not from the poll loop. The rebalance and duplicate rows come from the poll loop: a consumer that keeps polling stays in the group.
 
 **Result.**
 
 | | Fix off | Fix on |
 |---|---|---|
-| Rebalances | 10 | 0 |
-| Duplicate messages | 624 | 0 |
-| Peak lag (messages) | 1,769 | 504 |
-| Partition-seconds without an owner | 63.4 | 0.0 |
+| Rebalances | 9 | 0 |
+| Duplicate messages | 595 | 0 |
+| Peak lag (messages) | 2,111 | 462 |
+| Partition-seconds without an owner | 54.6 | 0.0 |
 
-A test against the broker also checks that the largest gap between two polls stays below 500 ms during a slow burst.
+A test against the broker also checks that the largest gap between two `consume()` calls stays below 500 ms during a slow burst. The poll thread measures that gap; it does not measure the time inside `consume()`, for example in a rebalance callback.
 
 **What the fix does not do.** A slow message is still slow. The fix keeps the consumer in the group while the message runs.
 
@@ -81,12 +83,12 @@ A test against the broker also checks that the largest gap between two polls sta
 
 | | Fix off | Fix on |
 |---|---|---|
-| Partition-seconds without an owner | 109.7 | 25.6 |
-| Rebalances | 10 | 8 |
-| Peak lag (messages) | 5,043 | 3,512 |
-| Duplicate messages | 2,234 | 444 |
+| Partition-seconds without an owner | 98.6 | 13.6 |
+| Rebalances | 8 | 6 |
+| Peak lag (messages) | 5,300 | 3,732 |
+| Duplicate messages | 2,537 | 591 |
 
-**What the fix does not do.** A cooperative rebalance needs two rounds: the first round revokes the partitions that move, and the second round assigns them. The second round is a full join round, so each partition that moves waits longer than in an eager rebalance. The protocol can also raise the rebalance count. In this run the count was 10 with the fix off and 8 with the fix on. The runner counts callbacks less than 1 s apart as one rebalance, so the two rounds count as one or two rebalances, by their timing.
+**What the fix does not do.** A cooperative rebalance needs two rounds: the first round revokes the partitions that move, and the second round assigns them. The second round is a full join round, so each partition that moves waits longer than in an eager rebalance. The protocol can also raise the rebalance count. In this run the count was 8 with the fix off and 6 with the fix on. The runner counts callbacks less than 1 s apart as one rebalance, so the two rounds count as one or two rebalances, by their timing.
 
 The first version of this scenario used a 5 ms handler. Then the revoke drain was almost instant, the eager stop was very short, and the two cooperative rounds gave **more** partition-seconds without an owner than the eager protocol. The cooperative protocol helps when a revoke costs time: busy consumers, state to flush, or many partitions.
 
@@ -104,13 +106,13 @@ The first version of this scenario used a 5 ms handler. Then the revoke drain wa
 
 | | Fix off | Fix on |
 |---|---|---|
-| Peak lag (messages) | 8,708 | 879 |
-| Final lag (messages) | 8,116 | 0 |
-| Final lag (seconds) | 22.7 | 0.0 |
-| Order violations by tenant | 0 | 9,743 |
-| Order violations by entity | 0 | 0 |
+| Peak lag (messages) | 8,746 | 665 |
+| Final lag (messages) | 7,982 | 0 |
+| Final lag (seconds) | 23.0 | 0.0 |
+| Order violations by tenant | 0 | 9,339 |
+| Check: order violations by entity (0 = kept) | 0 | 0 |
 
-**What the fix does not do.** Re-keying **removes the order between the entities of one tenant**. The audit counts it: 9,743 order violations by tenant with the fix on, against 0 with the fix off. The order of each entity stays (0 violations). Use this fix only when no code needs the order of a whole tenant.
+**What the fix does not do.** Re-keying **removes the order between the entities of one tenant**. The audit counts it: 9,339 order violations by tenant with the fix on, against 0 with the fix off. The order of each entity stays (0 violations). Use this fix only when no code needs the order of a whole tenant.
 
 Two rejected options: a random salt on the hot key removes the order even for one entity, and a custom partitioner that gives the hot key its own partition still puts that key on one lane.
 
@@ -128,13 +130,13 @@ Two rejected options: a random salt on the hot key removes the order even for on
 
 | | Fix off | Fix on |
 |---|---|---|
-| Lost messages | 383 | 0 |
-| Duplicate messages | 669 | 1,182 |
-| Final lag (messages) | 0 | 1,082 |
+| Lost messages | 571 | 0 |
+| Duplicate messages | 710 | 1,390 |
+| Final lag (messages) | 0 | 543 |
 
 **What the fix does not do.** Commit after processing stops lost messages. It does **not** stop duplicates: a message that is handled but not committed before the crash comes again. The number of lost messages with the fix off depends on how much work waits in the lanes at the kill. With a 10 ms handler, one tuning run lost no messages, so the published scenario uses a 25 ms handler.
 
-The final lag row shows the first blind spot below. With the fix off, the lag looks lower, because the committed offsets ran ahead of the handled messages.
+The final lag row shows the first blind spot below. With the fix off, the lag looks lower, because the committed offsets ran ahead of the handled messages. The final lag with the fix on (543 messages, 9.0 s) is real backlog: after the last kill at 25 s, the partitions of the killed consumer wait up to the 3 s session timeout, and the new owner handles again every message after the committed watermark. The lag falls after the last kill, but the 5 s drain is too short to reach 0.
 
 ---
 
@@ -143,7 +145,7 @@ The final lag row shows the first blind spot below. With the fix off, the lag lo
 `klag`, `kafka-consumer-groups.sh` and most lag exporters read the same source: the committed offset of the group. That source has two blind spots.
 
 1. **Auto-commit at poll time hides backlog.** When the consumer stores offsets at poll time (problem 5 with the fix off), the committed offset can be ahead of the handled messages. The lag tool then shows less lag than the real backlog. After a crash, that hidden backlog is lost, and the lag tool shows 0.
-2. **Work that is done but not committed shows as lag.** A commit after processing commits on a timer (every 1 s here) and only up to the contiguous watermark. So handled messages can still show as lag. This is why the fix-on rows show a small lag even when the consumer keeps up.
+2. **Work that is done but not committed shows as lag.** A commit after processing commits on a timer (every 1 s here) and only up to the contiguous watermark. So handled messages can still show as lag, about 1 s of work at most. A larger lag with the fix on, as in problem 5, is real backlog.
 
 The lag in seconds is more useful than the lag in messages for an alert, because it does not change with the produce rate. It is the age of the oldest message that is not committed.
 
